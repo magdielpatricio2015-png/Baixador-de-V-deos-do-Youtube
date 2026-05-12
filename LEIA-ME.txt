@@ -1,0 +1,27 @@
+Baixador de YouTube v3.1 para Windows
+
+O que foi corrigido/melhorado:
+- escolha entre baixar Video unico ou Playlist;
+- escolha de qualidade: MP4 1080p, 720p, 480p, 360p ou melhor disponivel;
+- nomes de arquivo corrigidos para video unico e playlist;
+- no modo Video unico, o programa usa noplaylist para nao puxar a lista inteira por engano;
+- no modo Playlist, o limite de itens passa a ser aplicado somente na playlist;
+- se o FFmpeg nao estiver disponivel, o app tenta baixar um MP4 pronto em vez de falhar ao unir audio e video;
+- instalador e inicializador agora procuram py ou python automaticamente;
+- instalador atualiza o yt-dlp, importante porque o YouTube muda com frequencia.
+
+Como usar:
+1. Extraia o zip.
+2. Rode instalar_dependencias.bat.
+3. Opcional, mas recomendado: rode baixar_ffmpeg_local.bat.
+4. Rode iniciar.bat.
+5. Cole o link do video ou da playlist.
+6. Em "Baixar", escolha Video unico ou Playlist.
+7. Em "Qualidade", escolha a qualidade desejada.
+8. Clique em Baixar agora.
+
+Observacoes:
+- Para 1080p e melhor qualidade, o FFmpeg e recomendado porque muitos videos do YouTube separam audio e video.
+- Sem FFmpeg, o programa tenta formatos prontos, que podem ficar limitados a uma qualidade menor.
+- Alguns videos podem falhar por login, idade, regiao, direitos autorais ou mudancas do YouTube. Nesses casos, tente atualizar dependencias e usar cookies.txt.
+- Use respeitando os direitos do conteudo e as regras da plataforma.

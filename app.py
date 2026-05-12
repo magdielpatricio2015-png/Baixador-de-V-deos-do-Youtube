@@ -1,973 +1,641 @@
+﻿# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import os
+import queue
 import re
-import base64
-import html
 import shutil
-import time
-import tempfile
-import zipfile
-from dataclasses import dataclass
-from datetime import datetime
+import threading
+import tkinter as tk
 from pathlib import Path
-from typing import Iterable
-from urllib.parse import urlparse
+from tkinter import filedialog, messagebox, ttk
 
-import streamlit as st
-from docx import Document
-from faster_whisper import WhisperModel
+APP_TITLE = "Baixador de YouTube v3.1"
+APP_SUBTITLE = "Playlist ou vídeo único com barra de progresso e modo MP4 mais compatível com Windows 11"
+APP_CREATOR = "Magdiel Patricio Torquet"
+APP_DIR = Path(__file__).resolve().parent
 
-
-APP_TITLE = "Transcritor EN-PT"
-VERSION = "v2.0"
-OUTPUT_DIR = Path("outputs")
-COOKIES_FILE = Path("cookies.txt")
-SECRET_COOKIES_KEY = "YOUTUBE_COOKIES"
-SECRET_COOKIES_B64_KEY = "YOUTUBE_COOKIES_B64"
-
-SUPPORTED_EXTENSIONS = {
-    ".mp3",
-    ".wav",
-    ".m4a",
-    ".aac",
-    ".flac",
-    ".ogg",
-    ".opus",
-    ".mp4",
-    ".mkv",
-    ".mov",
-    ".avi",
-    ".webm",
+VIDEO_QUALITIES = {
+    "MP4 1080p": "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b[height<=1080]/best[height<=1080]/best",
+    "MP4 720p": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv*[height<=720]+ba/b[height<=720]/best[height<=720]/best",
+    "MP4 480p": "bv*[height<=480][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/bv*[height<=480]+ba/b[height<=480]/best[height<=480]/best",
+    "MP4 360p": "bv*[height<=360][ext=mp4]+ba[ext=m4a]/b[height<=360][ext=mp4]/bv*[height<=360]+ba/b[height<=360]/best[height<=360]/best",
+    "Melhor disponivel": "bestvideo*+bestaudio/best",
 }
 
-YOUTUBE_DOMAINS = {
-    "youtube.com",
-    "www.youtube.com",
-    "m.youtube.com",
-    "youtu.be",
-    "music.youtube.com",
+VIDEO_QUALITIES_NO_FFMPEG = {
+    "MP4 1080p": "b[height<=1080][ext=mp4]/best[height<=1080]/best",
+    "MP4 720p": "b[height<=720][ext=mp4]/best[height<=720]/best",
+    "MP4 480p": "b[height<=480][ext=mp4]/best[height<=480]/best",
+    "MP4 360p": "b[height<=360][ext=mp4]/best[height<=360]/best",
+    "Melhor disponivel": "best",
 }
 
 
-@dataclass
-class Segmento:
-    start: float
-    end: float
-    text: str
-
-
-class LegendasYouTubeDisponiveis(Exception):
-    def __init__(self, source_name: str, segments: list[Segmento], lines: list[str]) -> None:
-        super().__init__("Usei legendas do YouTube como alternativa ao audio.")
-        self.source_name = source_name
-        self.segments = segments
-        self.lines = lines
-
-
-def aplicar_estilo() -> None:
-    st.set_page_config(page_title=APP_TITLE, page_icon="🎙️", layout="wide")
-    st.markdown(
-        """
-        <style>
-            .block-container {
-                padding-top: 2rem;
-                max-width: 1120px;
-            }
-            .status-box {
-                border: 1px solid #e5e7eb;
-                border-radius: 8px;
-                padding: .85rem 1rem;
-                background: #f9fafb;
-                color: #374151;
-                margin: .75rem 0 1rem;
-            }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-@st.cache_resource(show_spinner=False)
-def carregar_modelo(
-    model_name: str,
-    device: str,
-    compute_type: str,
-    local_only: bool,
-) -> WhisperModel:
-    return WhisperModel(
-        model_name,
-        device=device,
-        compute_type=compute_type,
-        local_files_only=local_only,
-    )
-
-
-def limpar_texto(nome: str) -> str:
-    return re.sub(r"\s+", " ", nome).strip()
-
-
-def nome_seguro(nome: str) -> str:
-    stem = Path(nome).stem
-    stem = re.sub(r"[^\w\-. ]+", "", stem, flags=re.UNICODE)
-    stem = re.sub(r"\s+", "_", stem).strip("._-")
-    return stem or "transcricao"
-
-
-def url_valida(url: str) -> bool:
-    parsed = urlparse(url.strip())
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
-
-
-def eh_youtube(url: str) -> bool:
-    domain = urlparse(url.strip()).netloc.lower()
-    return domain in YOUTUBE_DOMAINS or domain.endswith(".youtube.com")
-
-
-def salvar_upload(uploaded_file) -> Path:
-    suffix = Path(uploaded_file.name).suffix.lower()
-
-    if suffix not in SUPPORTED_EXTENSIONS:
-        raise ValueError(f"Formato nao suportado: {suffix}")
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(uploaded_file.getbuffer())
-        return Path(tmp.name)
-
-
-def baixar_link_direto(url: str, temp_dir: Path) -> tuple[Path, str]:
-    try:
-        import requests
-    except ImportError as exc:
-        raise RuntimeError("Instale 'requests' no requirements.txt.") from exc
-
-    parsed = urlparse(url.strip())
-    suffix = Path(parsed.path).suffix.lower()
-
-    if suffix not in SUPPORTED_EXTENSIONS:
-        raise ValueError("O link nao aponta diretamente para um arquivo de audio/video suportado.")
-
-    original_name = Path(parsed.path).name or f"midia{suffix}"
-    file_path = temp_dir / f"{nome_seguro(original_name)}{suffix}"
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept": "*/*",
-    }
-
-    try:
-        with requests.get(
-            url,
-            headers=headers,
-            stream=True,
-            timeout=60,
-            allow_redirects=True,
-        ) as response:
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "").lower()
-
-            if "text/html" in content_type:
-                raise RuntimeError("O link retornou uma pagina HTML, nao um arquivo de midia.")
-
-            with file_path.open("wb") as file:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        file.write(chunk)
-    except Exception as exc:
-        raise RuntimeError(
-            "Nao foi possivel baixar esse link direto. Confira se ele termina com "
-            ".mp3, .mp4, .wav, .m4a, .aac, .flac, .ogg, .opus ou .webm."
-        ) from exc
-
-    if not file_path.exists() or file_path.stat().st_size == 0:
-        raise RuntimeError("O arquivo baixado esta vazio.")
-
-    return file_path, original_name
-
-
-def explicar_erro_ytdlp(error_text: str, youtube: bool) -> str:
-    texto = error_text.lower()
-
-    if "sign in to confirm" in texto or "not a bot" in texto or "captcha" in texto:
-        return (
-            "O YouTube pediu confirmacao de acesso. Em servidores como Streamlit Cloud, "
-            "isso costuma acontecer. Exporte cookies do seu navegador para um arquivo "
-            "chamado cookies.txt e coloque na raiz do projeto."
-        )
-
-    if "private video" in texto or "members-only" in texto:
-        return "Esse video parece ser privado, restrito ou exclusivo para membros."
-
-    if "age-restricted" in texto or "age restricted" in texto:
-        return "Esse video tem restricao de idade. Use cookies.txt de uma conta que consiga assistir."
-
-    if "this video is unavailable" in texto or "video unavailable" in texto:
-        return "Esse video esta indisponivel para o servidor, pode ser por regiao, remocao ou privacidade."
-
-    if "ffmpeg" in texto:
-        return "O servidor precisa do FFmpeg instalado. No Streamlit Cloud, adicione um packages.txt com ffmpeg."
-
-    if youtube:
-        return (
-            "O YouTube recusou o download neste ambiente. Tente cookies.txt, use upload manual "
-            "do arquivo, ou cole um link direto para .mp3/.mp4."
-        )
-
-    return "O site recusou ou bloqueou o download do link."
-
-
-def segundos_vtt(valor: str) -> float:
-    partes = valor.replace(",", ".").split(":")
-
-    if len(partes) == 3:
-        horas, minutos, segundos = partes
-        return int(horas) * 3600 + int(minutos) * 60 + float(segundos)
-
-    if len(partes) == 2:
-        minutos, segundos = partes
-        return int(minutos) * 60 + float(segundos)
-
-    return float(partes[0])
-
-
-def limpar_linha_vtt(texto: str) -> str:
-    texto = re.sub(r"<[^>]+>", "", texto)
-    texto = re.sub(r"\{\\.*?\}", "", texto)
-    texto = html.unescape(texto)
-    return limpar_texto(texto)
-
-
-def parse_vtt(vtt_text: str) -> tuple[list[Segmento], list[str]]:
-    segmentos: list[Segmento] = []
-    linhas: list[str] = []
-    blocos = re.split(r"\n\s*\n", vtt_text.replace("\r\n", "\n"))
-
-    for bloco in blocos:
-        bloco_linhas = [linha.strip() for linha in bloco.split("\n") if linha.strip()]
-        tempo_index = next((i for i, linha in enumerate(bloco_linhas) if "-->" in linha), None)
-
-        if tempo_index is None:
-            continue
-
-        tempo = bloco_linhas[tempo_index]
-        match = re.search(r"(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})\s+-->\s+(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})", tempo)
-
-        if not match:
-            continue
-
-        texto = " ".join(limpar_linha_vtt(linha) for linha in bloco_linhas[tempo_index + 1 :])
-        texto = limpar_texto(texto)
-
-        if not texto:
-            continue
-
-        if linhas and texto == linhas[-1]:
-            continue
-
-        start = segundos_vtt(match.group(1))
-        end = segundos_vtt(match.group(2))
-        segmentos.append(Segmento(start=start, end=end, text=texto))
-        linhas.append(texto)
-
-    return segmentos, linhas
-
-
-def escolher_legenda(captions: dict) -> dict | None:
-    idiomas_preferidos = ("en", "en-US", "en-GB", "en-CA", "en-AU")
-
-    for idioma in idiomas_preferidos:
-        opcoes = captions.get(idioma)
-
-        if not opcoes:
-            continue
-
-        vtt_sem_traducao = next(
-            (
-                opcao
-                for opcao in opcoes
-                if opcao.get("ext") == "vtt" and "tlang=" not in opcao.get("url", "")
-            ),
-            None,
-        )
-
-        if vtt_sem_traducao:
-            return vtt_sem_traducao
-
-        return next((opcao for opcao in opcoes if opcao.get("ext") == "vtt"), opcoes[0])
-
-    idioma_en = next((idioma for idioma in captions if idioma.startswith("en")), None)
-
-    if idioma_en:
-        opcoes = captions[idioma_en]
-        vtt_sem_traducao = next(
-            (
-                opcao
-                for opcao in opcoes
-                if opcao.get("ext") == "vtt" and "tlang=" not in opcao.get("url", "")
-            ),
-            None,
-        )
-
-        if vtt_sem_traducao:
-            return vtt_sem_traducao
-
-        return next((opcao for opcao in opcoes if opcao.get("ext") == "vtt"), opcoes[0])
-
-    return None
-
-
-def extrair_legendas_youtube(url: str) -> tuple[str, list[Segmento], list[str]]:
-    try:
-        import requests
-        from yt_dlp import YoutubeDL
-    except ImportError as exc:
-        raise RuntimeError("Instale 'requests' e 'yt-dlp' no requirements.txt.") from exc
-
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-    }
-
-    cookiefile = preparar_cookiefile(Path(tempfile.mkdtemp(prefix="transcritor_cookies_")))
-
-    if cookiefile is not None:
-        ydl_opts["cookiefile"] = str(cookiefile)
-
-    with YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False, process=False)
-
-    captions = info.get("subtitles") or {}
-    automatic_captions = info.get("automatic_captions") or {}
-    legenda = escolher_legenda(captions) or escolher_legenda(automatic_captions)
-
-    if legenda is None or not legenda.get("url"):
-        raise RuntimeError("Nao encontrei legenda em ingles para usar como alternativa.")
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/vtt,text/plain,*/*",
-        "Accept-Language": "en-US,en;q=0.9,pt-BR;q=0.8,pt;q=0.7",
-        "Referer": "https://www.youtube.com/",
-    }
-
-    ultimo_erro_legenda = None
-
-    for tentativa in range(3):
-        try:
-            response = requests.get(legenda["url"], headers=headers, timeout=60)
-            response.raise_for_status()
-            break
-        except requests.HTTPError as exc:
-            ultimo_erro_legenda = exc
-
-            if response.status_code != 429 or tentativa == 2:
-                raise
-
-            time.sleep(2 + tentativa * 3)
-    else:
-        raise ultimo_erro_legenda
-
-    segments, lines = parse_vtt(response.text)
-
-    if not segments:
-        raise RuntimeError("A legenda foi encontrada, mas nao consegui converter em texto.")
-
-    source_name = limpar_texto(info.get("title") or "legendas_youtube")
-    return source_name, segments, lines
-
-
-def cookies_disponiveis() -> bool:
-    return (
-        COOKIES_FILE.exists()
-        or bool(st.secrets.get(SECRET_COOKIES_KEY, "").strip())
-        or bool(st.secrets.get(SECRET_COOKIES_B64_KEY, "").strip())
-    )
-
-
-def preparar_cookiefile(temp_dir: Path) -> Path | None:
-    secret_cookies = st.secrets.get(SECRET_COOKIES_KEY, "").strip()
-    secret_cookies_b64 = st.secrets.get(SECRET_COOKIES_B64_KEY, "").strip()
-
-    if secret_cookies:
-        cookie_path = temp_dir / "youtube_cookies.txt"
-        cookie_path.write_text(secret_cookies, encoding="utf-8")
-        return cookie_path
-
-    if secret_cookies_b64:
-        try:
-            decoded = base64.b64decode(secret_cookies_b64).decode("utf-8")
-        except Exception as exc:
-            raise RuntimeError("YOUTUBE_COOKIES_B64 esta invalido nos Secrets do Streamlit.") from exc
-
-        cookie_path = temp_dir / "youtube_cookies.txt"
-        cookie_path.write_text(decoded, encoding="utf-8")
-        return cookie_path
-
-    if COOKIES_FILE.exists():
-        return COOKIES_FILE
-
-    return None
-
-
-def baixar_com_ytdlp(url: str, temp_dir: Path) -> tuple[Path, str]:
-    try:
-        from yt_dlp import YoutubeDL
-        from yt_dlp.utils import DownloadError
-    except ImportError as exc:
-        raise RuntimeError("Instale 'yt-dlp' no requirements.txt.") from exc
-
-    base_opts = {
-        "outtmpl": str(temp_dir / "%(title).200B.%(ext)s"),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "retries": 5,
-        "fragment_retries": 5,
-        "socket_timeout": 30,
-        "concurrent_fragment_downloads": 1,
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            "Accept": "*/*",
-            "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
-        },
-    }
-
-    cookiefile = preparar_cookiefile(temp_dir)
-
-    if cookiefile is not None:
-        base_opts["cookiefile"] = str(cookiefile)
-
-    tentativas = [
-        {
-            "format": "bestaudio/best",
-            "extractor_args": {"youtube": {"player_client": ["web"]}},
-        },
-        {
-            "format": "best[acodec!=none]/best",
-            "extractor_args": {"youtube": {"player_client": ["web"]}},
-        },
-        {
-            "format": "best",
-        },
+class GuiLogger:
+    def __init__(self, q: queue.Queue):
+        self.q = q
+
+    def debug(self, msg):
+        if msg:
+            self.q.put(("log", str(msg)))
+            self._parse_item_line(str(msg))
+
+    def warning(self, msg):
+        if msg:
+            self.q.put(("log", "AVISO: " + str(msg)))
+
+    def error(self, msg):
+        if msg:
+            self.q.put(("log", "ERRO: " + str(msg)))
+
+    def _parse_item_line(self, text: str):
+        match = re.search(r"Downloading item\s+(\d+)\s+of\s+(\d+)", text)
+        if match:
+            current = int(match.group(1))
+            total = int(match.group(2))
+            self.q.put(("playlist_position", {"current": current, "total": total}))
+
+
+def format_bytes(num: float | int | None) -> str:
+    if not num:
+        return "0 B"
+    value = float(num)
+    units = ["B", "KB", "MB", "GB", "TB"]
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TB"
+
+
+def format_speed(num: float | int | None) -> str:
+    if not num:
+        return "--"
+    return f"{format_bytes(num)}/s"
+
+
+def format_eta(seconds: float | int | None) -> str:
+    if seconds is None:
+        return "--"
+    seconds = int(max(0, seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def find_ffmpeg() -> str:
+    candidates = [
+        APP_DIR / "ffmpeg" / "bin" / "ffmpeg.exe",
+        APP_DIR / "ffmpeg.exe",
+        APP_DIR / "bin" / "ffmpeg.exe",
     ]
-
-    info = None
-    ultimo_erro = ""
-
-    for tentativa in tentativas:
-        ydl_opts = {**base_opts, **tentativa}
-
-        try:
-            with YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                break
-        except DownloadError as exc:
-            ultimo_erro = str(exc)
-
-            if "Requested format is not available" not in ultimo_erro:
-                explanation = explicar_erro_ytdlp(ultimo_erro, eh_youtube(url))
-                raise RuntimeError(
-                    f"{explanation}\n\nDetalhe tecnico do yt-dlp: {ultimo_erro}"
-                ) from exc
-
-    if info is None:
-        try:
-            source_name, segments, lines = extrair_legendas_youtube(url)
-        except Exception as exc:
-            raise RuntimeError(
-                "O YouTube abriu o video, mas nao entregou nenhum formato com audio para baixar. "
-                "Tambem nao consegui usar legendas automaticas. Tente outro video, use upload manual, "
-                "ou baixe o audio fora do Streamlit e envie o arquivo.\n\n"
-                f"Detalhe tecnico do yt-dlp: {ultimo_erro}\n"
-                f"Detalhe das legendas: {exc}"
-            ) from exc
-
-        raise LegendasYouTubeDisponiveis(source_name, segments, lines)
-
-    arquivos = [path for path in temp_dir.iterdir() if path.is_file()]
-
-    if not arquivos:
-        raise RuntimeError("Nenhum arquivo foi baixado a partir do link.")
-
-    arquivo_baixado = max(arquivos, key=lambda path: path.stat().st_size)
-    source_name = limpar_texto(info.get("title") or arquivo_baixado.name)
-
-    return arquivo_baixado, source_name
-
-
-def baixar_midia_link(url: str) -> tuple[Path, str, Path]:
-    if not url_valida(url):
-        raise ValueError("Informe um link valido com http:// ou https://.")
-
-    temp_dir = Path(tempfile.mkdtemp(prefix="transcritor_link_"))
-
-    try:
-        parsed = urlparse(url.strip())
-        suffix = Path(parsed.path).suffix.lower()
-
-        if suffix in SUPPORTED_EXTENSIONS:
-            file_path, source_name = baixar_link_direto(url, temp_dir)
-        else:
-            file_path, source_name = baixar_com_ytdlp(url, temp_dir)
-
-        return file_path, source_name, temp_dir
-    except Exception:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
-
-
-def transcrever(
-    audio_path: Path,
-    model_name: str,
-    device: str,
-    compute_type: str,
-    local_only: bool,
-) -> tuple[list[Segmento], list[str], object]:
-    model = carregar_modelo(model_name, device, compute_type, local_only)
-    raw_segments, info = model.transcribe(
-        str(audio_path),
-        language="en",
-        vad_filter=True,
-        beam_size=5,
-    )
-
-    segmentos: list[Segmento] = []
-    linhas: list[str] = []
-
-    for segment in raw_segments:
-        texto = segment.text.strip()
-        if not texto:
-            continue
-
-        segmentos.append(Segmento(float(segment.start), float(segment.end), texto))
-        linhas.append(texto)
-
-    if not segmentos:
-        raise RuntimeError("Nenhum trecho de fala foi detectado no arquivo.")
-
-    return segmentos, linhas, info
-
-
-@st.cache_resource(show_spinner=False)
-def garantir_argos_en_pt() -> str:
-    try:
-        import argostranslate.package
-        import argostranslate.translate
-    except ImportError as exc:
-        raise RuntimeError("Instale 'argostranslate' no requirements.txt.") from exc
-
-    installed_languages = argostranslate.translate.get_installed_languages()
-    from_lang = next((lang for lang in installed_languages if lang.code == "en"), None)
-    to_lang = next((lang for lang in installed_languages if lang.code == "pt"), None)
-
-    if from_lang is not None and to_lang is not None:
-        try:
-            from_lang.get_translation(to_lang)
-            return "Traducao EN -> PT disponivel."
-        except Exception:
-            pass
-
-    argostranslate.package.update_package_index()
-    available_packages = argostranslate.package.get_available_packages()
-    package = next(
-        (pkg for pkg in available_packages if pkg.from_code == "en" and pkg.to_code == "pt"),
-        None,
-    )
-
-    if package is None:
-        raise RuntimeError("Pacote EN -> PT nao encontrado no indice do Argos.")
-
-    package_path = package.download()
-    argostranslate.package.install_from_path(package_path)
-
-    return "Pacote de traducao EN -> PT instalado."
-
-
-def load_argos_translation():
-    try:
-        import argostranslate.translate
-    except ImportError:
-        return None, "Argos Translate nao esta instalado."
-
-    installed_languages = argostranslate.translate.get_installed_languages()
-    from_lang = next((lang for lang in installed_languages if lang.code == "en"), None)
-    to_lang = next((lang for lang in installed_languages if lang.code == "pt"), None)
-
-    if from_lang is None or to_lang is None:
-        return None, "Pacote de traducao EN -> PT ainda nao instalado."
-
-    try:
-        translator = from_lang.get_translation(to_lang)
-    except Exception:
-        return None, "Pacote EN -> PT encontrado, mas nao pode ser carregado."
-
-    return translator, "Traducao EN -> PT pronta."
-
-
-def translate_lines_argos(lines: Iterable[str]) -> list[str]:
-    translator, status = load_argos_translation()
-
-    if translator is None:
-        raise RuntimeError(status)
-
-    return [translator.translate(line).strip() for line in lines]
-
-
-def agrupar_paragrafos(
-    segments: list[Segmento],
-    lines: list[str],
-    pause_seconds: float,
-) -> list[str]:
-    if not segments or not lines:
-        return []
-
-    paragraphs: list[str] = []
-    current: list[str] = [lines[0]]
-
-    for index in range(1, min(len(segments), len(lines))):
-        pause = segments[index].start - segments[index - 1].end
-        if pause >= pause_seconds:
-            paragraphs.append(" ".join(current).strip())
-            current = [lines[index]]
-        else:
-            current.append(lines[index])
-
-    if current:
-        paragraphs.append(" ".join(current).strip())
-
-    return paragraphs
-
-
-def format_srt_time(seconds: float) -> str:
-    milliseconds = int(round(seconds * 1000))
-    hours = milliseconds // 3_600_000
-    milliseconds %= 3_600_000
-    minutes = milliseconds // 60_000
-    milliseconds %= 60_000
-    secs = milliseconds // 1000
-    millis = milliseconds % 1000
-    return f"{hours:02}:{minutes:02}:{secs:02},{millis:03}"
-
-
-def write_srt(
-    path: Path,
-    segments: list[Segmento],
-    lines: list[str] | None = None,
-) -> None:
-    with path.open("w", encoding="utf-8") as file:
-        for index, segment in enumerate(segments, start=1):
-            text = lines[index - 1] if lines and index - 1 < len(lines) else segment.text
-            file.write(f"{index}\n")
-            file.write(f"{format_srt_time(segment.start)} --> {format_srt_time(segment.end)}\n")
-            file.write(f"{text.strip()}\n\n")
-
-
-def write_txt(path: Path, title: str, paragraphs: list[str]) -> None:
-    with path.open("w", encoding="utf-8") as file:
-        file.write(f"{title}\n")
-        file.write("=" * len(title))
-        file.write("\n\n")
-        file.write("\n\n".join(paragraphs))
-
-
-def write_docx(
-    path: Path,
-    source_name: str,
-    english_paragraphs: list[str],
-    portuguese_paragraphs: list[str] | None,
-) -> None:
-    doc = Document()
-    doc.add_heading("Transcricao e traducao", level=1)
-    doc.add_paragraph(f"Arquivo original: {source_name}")
-    doc.add_paragraph(f"Gerado em: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
-
-    if portuguese_paragraphs:
-        doc.add_heading("Traducao em portugues", level=2)
-        for paragraph in portuguese_paragraphs:
-            doc.add_paragraph(paragraph)
-
-    doc.add_heading("Transcricao em ingles", level=2)
-    for paragraph in english_paragraphs:
-        doc.add_paragraph(paragraph)
-
-    doc.save(path)
-
-
-def gerar_arquivos(
-    source_name: str,
-    segments: list[Segmento],
-    english_lines: list[str],
-    portuguese_lines: list[str] | None,
-    pause_seconds: float,
-) -> tuple[list[Path], str, str]:
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    base = nome_seguro(source_name)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = OUTPUT_DIR / f"{base}_{timestamp}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    english_paragraphs = agrupar_paragrafos(segments, english_lines, pause_seconds)
-    portuguese_paragraphs = (
-        agrupar_paragrafos(segments, portuguese_lines, pause_seconds)
-        if portuguese_lines is not None
-        else None
-    )
-
-    created: list[Path] = []
-
-    english_txt = out_dir / f"{base}_transcricao_en.txt"
-    write_txt(english_txt, "Transcricao em ingles", english_paragraphs)
-    created.append(english_txt)
-
-    if portuguese_paragraphs is not None:
-        pt_txt = out_dir / f"{base}_traducao_pt.txt"
-        write_txt(pt_txt, "Traducao em portugues", portuguese_paragraphs)
-        created.append(pt_txt)
-
-    en_srt = out_dir / f"{base}_legenda_en.srt"
-    write_srt(en_srt, segments)
-    created.append(en_srt)
-
-    if portuguese_lines is not None:
-        pt_srt = out_dir / f"{base}_legenda_pt.srt"
-        write_srt(pt_srt, segments, portuguese_lines)
-        created.append(pt_srt)
-
-    docx_path = out_dir / f"{base}_transcricao_traducao.docx"
-    write_docx(docx_path, source_name, english_paragraphs, portuguese_paragraphs)
-    created.append(docx_path)
-
-    zip_path = out_dir / f"{base}_resultado.zip"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for path in created:
-            zf.write(path, arcname=path.name)
-
-    preview_pt = "\n\n".join(portuguese_paragraphs or [])
-    preview_en = "\n\n".join(english_paragraphs)
-
-    return [zip_path] + created, preview_pt, preview_en
-
-
-def mostrar_ajuda_youtube() -> None:
-    st.markdown(
-        """
-        <div class="status-box">
-            <strong>Sobre links do YouTube</strong><br>
-            O app tenta usar yt-dlp. Se o YouTube bloquear o servidor, use upload manual
-            ou configure YOUTUBE_COOKIES_B64 nos secrets do Streamlit. Links diretos para
-            arquivos .mp3 ou .mp4 costumam funcionar sem cookies.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def main() -> None:
-    aplicar_estilo()
-
-    st.title(f"{APP_TITLE} {VERSION}")
-    st.caption("Transcreve audio/video em ingles, traduz para portugues e gera TXT, SRT, Word e ZIP.")
-
-    with st.sidebar:
-        st.header("Configuracao")
-
-        model_name = st.selectbox("Modelo Whisper", ["tiny", "base", "small", "medium"], index=1)
-        device = st.selectbox("Dispositivo", ["cpu", "cuda"], index=0)
-        compute_type = st.selectbox("Precisao", ["int8", "float16", "float32"], index=0)
-        local_only = st.checkbox("Usar somente modelos ja baixados", value=False)
-        pause_seconds = st.slider("Pausa para paragrafo", 0.5, 5.0, 0.8, 0.1)
-        traduzir = st.checkbox("Traduzir para portugues", value=True)
-        instalar_auto = st.checkbox("Instalar traducao EN-PT automaticamente", value=True)
-        mostrar_diagnostico = st.checkbox("Mostrar diagnostico tecnico de links", value=True)
-
-        if traduzir and instalar_auto:
-            try:
-                with st.spinner("Verificando traducao EN -> PT..."):
-                    st.caption(garantir_argos_en_pt())
-            except Exception as exc:
-                st.warning(f"Traducao automatica indisponivel: {exc}")
-
-        translator, argos_status = load_argos_translation()
-        st.caption(argos_status)
-
-        if translator is None and st.button("Instalar traducao EN-PT"):
-            with st.spinner("Instalando pacote de traducao..."):
-                garantir_argos_en_pt.clear()
-                st.success(garantir_argos_en_pt())
-                st.rerun()
-
-    modo_entrada = st.radio(
-        "Escolha a origem do audio/video",
-        ["Enviar arquivo", "Usar link"],
-        horizontal=True,
-    )
-
-    uploaded = None
-    link_midia = ""
-
-    if modo_entrada == "Enviar arquivo":
-        uploaded = st.file_uploader(
-            "Envie um audio ou video em ingles",
-            type=[
-                "mp3",
-                "wav",
-                "m4a",
-                "aac",
-                "flac",
-                "ogg",
-                "opus",
-                "mp4",
-                "mkv",
-                "mov",
-                "avi",
-                "webm",
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    in_path = shutil.which("ffmpeg")
+    return in_path or ""
+
+
+class App:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("1120x820")
+        self.root.minsize(980, 700)
+
+        self.queue: queue.Queue = queue.Queue()
+        self.worker: threading.Thread | None = None
+        self.cancel_requested = False
+
+        self.url_var = tk.StringVar()
+        self.output_var = tk.StringVar(value=str(Path.home() / "Downloads" / "YouTube"))
+        self.mode_var = tk.StringVar(value="Vídeo MP4 compatível")
+        self.source_var = tk.StringVar(value="Video unico")
+        self.quality_var = tk.StringVar(value="MP4 720p")
+        self.name_folder_var = tk.BooleanVar(value=True)
+        self.use_archive_var = tk.BooleanVar(value=True)
+        self.limit_var = tk.StringVar(value="")
+        self.cookies_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(value="Pronto.")
+        self.info_title_var = tk.StringVar(value="Título: ainda não analisado")
+        self.info_count_var = tk.StringVar(value="Itens: --")
+        self.info_ffmpeg_var = tk.StringVar(value="FFmpeg: verificando...")
+        self.current_item_var = tk.StringVar(value="Item atual: --")
+        self.current_stats_var = tk.StringVar(value="Progresso do item: 0% | Velocidade: -- | ETA: --")
+        self.overall_stats_var = tk.StringVar(value="Progresso total: 0 de 0")
+        self.current_progress = tk.DoubleVar(value=0.0)
+        self.overall_progress = tk.DoubleVar(value=0.0)
+
+        self.total_items = 0
+        self.completed_items = 0
+        self.failed_items = 0
+        self.last_seen_playlist_index = 0
+        self.ffmpeg_path = find_ffmpeg()
+
+        self._build_ui()
+        self._refresh_ffmpeg_label()
+        self.root.after(120, self._poll_queue)
+
+    def _build_ui(self):
+        outer = ttk.Frame(self.root, padding=12)
+        outer.pack(fill="both", expand=True)
+
+        ttk.Label(outer, text=APP_TITLE, font=("Segoe UI", 18, "bold")).pack(anchor="w")
+        ttk.Label(outer, text=APP_SUBTITLE).pack(anchor="w", pady=(0, 10))
+
+        top_card = ttk.LabelFrame(outer, text="Configurações", padding=12)
+        top_card.pack(fill="x")
+
+        ttk.Label(top_card, text="Link do YouTube:").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(top_card, textvariable=self.url_var, width=92).grid(row=0, column=1, columnspan=4, sticky="ew", pady=4)
+        ttk.Button(top_card, text="Analisar link", command=self.analyze_link).grid(row=0, column=5, padx=(8, 0), pady=4, sticky="ew")
+
+        ttk.Label(top_card, text="Pasta de saída:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(top_card, textvariable=self.output_var, width=72).grid(row=1, column=1, columnspan=3, sticky="ew", pady=4)
+        ttk.Button(top_card, text="Escolher pasta", command=self.choose_output).grid(row=1, column=4, padx=(8, 0), pady=4, sticky="ew")
+        ttk.Button(top_card, text="Abrir pasta", command=self.open_output_folder).grid(row=1, column=5, padx=(8, 0), pady=4, sticky="ew")
+
+        ttk.Label(top_card, text="Modo:").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Combobox(
+            top_card,
+            textvariable=self.mode_var,
+            values=[
+                "Vídeo MP4 compatível",
+                "Apenas áudio MP3",
+                "Melhor qualidade disponível",
             ],
-        )
+            state="readonly",
+            width=34,
+        ).grid(row=2, column=1, sticky="w", pady=4)
 
-        if uploaded is None:
-            st.info("Escolha um arquivo para comecar.")
-            return
+        ttk.Label(top_card, text="Baixar:").grid(row=2, column=2, sticky="e", pady=4)
+        ttk.Combobox(
+            top_card,
+            textvariable=self.source_var,
+            values=["Video unico", "Playlist"],
+            state="readonly",
+            width=16,
+        ).grid(row=2, column=3, sticky="w", pady=4)
 
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Arquivo", limpar_texto(uploaded.name)[:32])
-        c2.metric("Tamanho", f"{uploaded.size / (1024 * 1024):.1f} MB")
-        c3.metric("Modelo", model_name)
+        ttk.Label(top_card, text="Qualidade:").grid(row=2, column=4, sticky="e", pady=4)
+        ttk.Combobox(
+            top_card,
+            textvariable=self.quality_var,
+            values=list(VIDEO_QUALITIES.keys()),
+            state="readonly",
+            width=18,
+        ).grid(row=2, column=5, sticky="w", pady=4)
 
-    else:
-        link_midia = st.text_input(
-            "Cole o link do audio ou video",
-            placeholder="https://www.youtube.com/watch?v=... ou https://site.com/audio.mp3",
-        )
-        mostrar_ajuda_youtube()
+        ttk.Label(top_card, text="Limitar itens da playlist (opcional):").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Entry(top_card, textvariable=self.limit_var, width=10).grid(row=3, column=1, sticky="w", pady=4)
+        ttk.Label(top_card, text="Use apenas no modo Playlist.").grid(row=3, column=2, columnspan=4, sticky="w", pady=4)
 
-        if link_midia.strip() and eh_youtube(link_midia):
-            if cookies_disponiveis():
-                st.success("Cookies encontrados. O app vai tentar usar esses cookies no YouTube.")
-            else:
-                st.warning(
-                    "YouTube detectado. Sem YOUTUBE_COOKIES_B64 nos secrets, "
-                    "o Streamlit Cloud pode ser bloqueado."
-                )
+        ttk.Label(top_card, text="cookies.txt (opcional):").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Entry(top_card, textvariable=self.cookies_var, width=72).grid(row=4, column=1, columnspan=3, sticky="ew", pady=4)
+        ttk.Button(top_card, text="Escolher cookies", command=self.choose_cookies).grid(row=4, column=4, padx=(8, 0), pady=4, sticky="ew")
+        ttk.Button(top_card, text="Limpar cookies", command=lambda: self.cookies_var.set("")).grid(row=4, column=5, padx=(8, 0), pady=4, sticky="ew")
 
-        if not link_midia.strip():
-            st.info("Cole um link para comecar.")
-            return
+        opts = ttk.Frame(top_card)
+        opts.grid(row=5, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(opts, text="Criar subpasta com nome da playlist", variable=self.name_folder_var).pack(side="left", padx=(0, 18))
+        ttk.Checkbutton(opts, text="Evitar repetir itens já baixados", variable=self.use_archive_var).pack(side="left")
 
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Origem", "YouTube" if eh_youtube(link_midia) else "Link")
-        c2.metric("Cookies", "Sim" if cookies_disponiveis() else "Nao")
-        c3.metric("Modelo", model_name)
+        info_card = ttk.LabelFrame(outer, text="Informações do link", padding=12)
+        info_card.pack(fill="x", pady=(12, 0))
+        ttk.Label(info_card, textvariable=self.info_title_var).pack(anchor="w")
+        ttk.Label(info_card, textvariable=self.info_count_var).pack(anchor="w", pady=(4, 0))
+        ttk.Label(info_card, textvariable=self.info_ffmpeg_var).pack(anchor="w", pady=(4, 0))
 
-    if not st.button("Transcrever agora", type="primary", use_container_width=True):
-        return
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=12)
+        self.start_btn = ttk.Button(actions, text="Baixar agora", command=self.start_download)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(actions, text="Parar", command=self.stop_download, state="disabled")
+        self.stop_btn.pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Atualizar FFmpeg", command=self.refresh_ffmpeg).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Limpar log", command=self.clear_log).pack(side="left", padx=(8, 0))
 
-    temp_path: Path | None = None
-    temp_dir_link: Path | None = None
-    source_name = ""
-    segments: list[Segmento] | None = None
-    english_lines: list[str] | None = None
+        prog_card = ttk.LabelFrame(outer, text="Progresso", padding=12)
+        prog_card.pack(fill="x")
+        ttk.Label(prog_card, textvariable=self.current_item_var, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self.current_bar = ttk.Progressbar(prog_card, orient="horizontal", mode="determinate", maximum=100, variable=self.current_progress)
+        self.current_bar.pack(fill="x", pady=(6, 2))
+        ttk.Label(prog_card, textvariable=self.current_stats_var).pack(anchor="w", pady=(0, 10))
 
-    try:
-        if modo_entrada == "Enviar arquivo":
-            temp_path = salvar_upload(uploaded)
-            source_name = uploaded.name
+        ttk.Label(prog_card, text="Progresso total da lista", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self.overall_bar = ttk.Progressbar(prog_card, orient="horizontal", mode="determinate", maximum=100, variable=self.overall_progress)
+        self.overall_bar.pack(fill="x", pady=(6, 2))
+        ttk.Label(prog_card, textvariable=self.overall_stats_var).pack(anchor="w")
+
+        status_card = ttk.LabelFrame(outer, text="Status", padding=10)
+        status_card.pack(fill="x", pady=(12, 0))
+        ttk.Label(status_card, textvariable=self.status_var).pack(anchor="w")
+
+        log_box = ttk.LabelFrame(outer, text="Log", padding=10)
+        log_box.pack(fill="both", expand=True, pady=(12, 0))
+        self.log = tk.Text(log_box, wrap="word", height=20)
+        self.log.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(log_box, orient="vertical", command=self.log.yview)
+        scroll.pack(side="right", fill="y")
+        self.log.configure(yscrollcommand=scroll.set)
+
+        ttk.Label(outer, text=f"Criado por {APP_CREATOR}").pack(anchor="e", pady=(8, 0))
+
+        for col in range(6):
+            top_card.columnconfigure(col, weight=1 if col in (1, 2, 3) else 0)
+
+    def _refresh_ffmpeg_label(self):
+        if self.ffmpeg_path:
+            self.info_ffmpeg_var.set(f"FFmpeg: encontrado em {self.ffmpeg_path}")
         else:
-            with st.spinner("Baixando midia do link..."):
-                try:
-                    temp_path, source_name, temp_dir_link = baixar_midia_link(link_midia)
-                except LegendasYouTubeDisponiveis as exc:
-                    source_name = exc.source_name
-                    segments = exc.segments
-                    english_lines = exc.lines
-                    st.warning(
-                        "Nao consegui baixar o audio desse video. Usei as legendas do YouTube "
-                        "como alternativa para gerar os arquivos."
-                    )
-
-        if segments is None or english_lines is None:
-            with st.spinner("Carregando modelo e transcrevendo..."):
-                segments, english_lines, _info = transcrever(
-                    temp_path,
-                    model_name,
-                    device,
-                    compute_type,
-                    local_only,
-                )
-
-        portuguese_lines: list[str] | None = None
-        traducao_falhou = False
-
-        if traduzir:
-            with st.spinner("Traduzindo para portugues..."):
-                try:
-                    portuguese_lines = translate_lines_argos(english_lines)
-                except Exception as exc:
-                    traducao_falhou = True
-                    st.warning(
-                        "A transcricao foi concluida, mas a traducao nao foi realizada. "
-                        f"Motivo: {exc}"
-                    )
-
-        with st.spinner("Gerando arquivos..."):
-            files, preview_pt, preview_en = gerar_arquivos(
-                source_name,
-                segments,
-                english_lines,
-                portuguese_lines,
-                pause_seconds,
+            self.info_ffmpeg_var.set(
+                "FFmpeg: não encontrado. O modo MP4 ainda tenta baixar arquivos prontos, "
+                "mas mais vídeos funcionarão depois de rodar 'baixar_ffmpeg_local.bat'."
             )
 
-        tab1, tab2 = st.tabs(["Portugues", "Ingles"])
+    def refresh_ffmpeg(self):
+        self.ffmpeg_path = find_ffmpeg()
+        self._refresh_ffmpeg_label()
+        messagebox.showinfo(APP_TITLE, self.info_ffmpeg_var.get())
 
-        with tab1:
-            if portuguese_lines and not traducao_falhou:
-                st.text_area("Traducao", preview_pt, height=320)
-            else:
-                st.info("Traducao indisponivel.")
+    def log_line(self, text: str):
+        self.log.insert("end", text.rstrip() + "\n")
+        self.log.see("end")
 
-        with tab2:
-            st.text_area("Transcricao original", preview_en, height=320)
+    def choose_output(self):
+        folder = filedialog.askdirectory(title="Escolher pasta de saída")
+        if folder:
+            self.output_var.set(folder)
 
-        st.success("Processamento concluido. Baixe os arquivos abaixo.")
+    def open_output_folder(self):
+        path = Path(self.output_var.get().strip())
+        path.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(path))
 
-        for file_path in files:
-            with file_path.open("rb") as file:
-                st.download_button(
-                    label=f"Baixar {file_path.name}",
-                    data=file,
-                    file_name=file_path.name,
-                    mime="application/octet-stream",
-                )
+    def choose_cookies(self):
+        path = filedialog.askopenfilename(
+            title="Escolher cookies.txt",
+            filetypes=[("Arquivo cookies", "*.txt"), ("Todos os arquivos", "*.*")],
+        )
+        if path:
+            self.cookies_var.set(path)
 
-    except Exception as exc:
-        message = str(exc)
+    def clear_log(self):
+        self.log.delete("1.0", "end")
 
-        if not mostrar_diagnostico and "Detalhe tecnico do yt-dlp:" in message:
-            message = message.split("Detalhe tecnico do yt-dlp:", maxsplit=1)[0].strip()
+    def validate(self, *, require_ffmpeg_for_mp3: bool = True) -> bool:
+        url = self.url_var.get().strip()
+        out = self.output_var.get().strip()
+        if not url:
+            messagebox.showerror(APP_TITLE, "Cole o link do vídeo ou da playlist.")
+            return False
+        if "youtube.com" not in url and "youtu.be" not in url:
+            messagebox.showerror(APP_TITLE, "Informe um link do YouTube.")
+            return False
+        if not out:
+            messagebox.showerror(APP_TITLE, "Escolha a pasta de saída.")
+            return False
 
-        st.error(message)
-
-    finally:
-        if temp_path and temp_path.exists():
+        limit = self.limit_var.get().strip()
+        if limit:
             try:
-                temp_path.unlink()
+                if int(limit) <= 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(APP_TITLE, "O limite deve ser um número inteiro positivo.")
+                return False
+
+        cookies = self.cookies_var.get().strip()
+        if cookies and not Path(cookies).exists():
+            messagebox.showerror(APP_TITLE, "O arquivo cookies.txt não foi encontrado.")
+            return False
+
+        if require_ffmpeg_for_mp3 and self.mode_var.get() == "Apenas áudio MP3" and not self.ffmpeg_path:
+            messagebox.showerror(
+                APP_TITLE,
+                "Para converter para MP3, o FFmpeg é necessário. Rode o arquivo 'baixar_ffmpeg_local.bat' e depois clique em 'Atualizar FFmpeg'.",
+            )
+            return False
+        return True
+
+    def analyze_link(self):
+        if self.worker and self.worker.is_alive():
+            messagebox.showwarning(APP_TITLE, "Espere o processo atual terminar primeiro.")
+            return
+        if not self.validate(require_ffmpeg_for_mp3=False):
+            return
+        self.status_var.set("Analisando link...")
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="disabled")
+        self.log_line("")
+        self.log_line("Analisando link...")
+        self.worker = threading.Thread(target=self._run_analyze, daemon=True)
+        self.worker.start()
+
+    def _run_analyze(self):
+        try:
+            from yt_dlp import YoutubeDL
+
+            opts = {
+                "quiet": True,
+                "skip_download": True,
+                "extract_flat": True,
+                "ignoreerrors": True,
+                "noplaylist": self.source_var.get() == "Video unico",
+                "logger": GuiLogger(self.queue),
+                "cookiefile": self.cookies_var.get().strip() or None,
+                "playlist_items": f"1:{self.limit_var.get().strip()}" if self.source_var.get() == "Playlist" and self.limit_var.get().strip() else None,
+            }
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(self.url_var.get().strip(), download=False)
+
+            if not info:
+                self.queue.put(("error", "Não foi possível analisar o link."))
+                return
+
+            entries = info.get("entries") or []
+            title = info.get("title") or info.get("webpage_url") or "Sem título"
+            count = len([e for e in entries if e]) if entries else 1
+            self.queue.put(("analysis_done", {"title": title, "count": count}))
+        except Exception as e:
+            self.queue.put(("error", f"Falha ao analisar o link: {e}"))
+
+    def _build_ydl_opts(self):
+        output_dir = Path(self.output_var.get().strip())
+        output_dir.mkdir(parents=True, exist_ok=True)
+        mode = self.mode_var.get()
+        source = self.source_var.get()
+        quality = self.quality_var.get()
+        limit = self.limit_var.get().strip()
+        cookies = self.cookies_var.get().strip()
+
+        if source == "Playlist" and self.name_folder_var.get():
+            template = str(output_dir / "%(playlist_title)s" / "%(playlist_index)03d - %(title)s.%(ext)s")
+        elif source == "Playlist":
+            template = str(output_dir / "%(playlist_index)03d - %(title)s.%(ext)s")
+        else:
+            template = str(output_dir / "%(title)s.%(ext)s")
+
+        opts: dict = {
+            "outtmpl": template,
+            "windowsfilenames": True,
+            "ignoreerrors": True,
+            "continuedl": True,
+            "retries": 10,
+            "fragment_retries": 10,
+            "concurrent_fragment_downloads": 4,
+            "noplaylist": source == "Video unico",
+            "logger": GuiLogger(self.queue),
+            "progress_hooks": [self._progress_hook],
+            "cookiefile": cookies or None,
+            "playlist_items": f"1:{limit}" if source == "Playlist" and limit else None,
+            "overwrites": False,
+            "no_warnings": False,
+        }
+
+        if self.use_archive_var.get():
+            opts["download_archive"] = str(output_dir / "baixados_archive.txt")
+        if self.ffmpeg_path:
+            opts["ffmpeg_location"] = self.ffmpeg_path
+
+        if mode == "Vídeo MP4 compatível":
+            if self.ffmpeg_path:
+                opts["format"] = VIDEO_QUALITIES.get(quality, VIDEO_QUALITIES["MP4 720p"])
+                opts["merge_output_format"] = "mp4"
+            else:
+                opts["format"] = VIDEO_QUALITIES_NO_FFMPEG.get(quality, VIDEO_QUALITIES_NO_FFMPEG["MP4 720p"])
+        elif mode == "Apenas áudio MP3":
+            opts["format"] = "bestaudio/best"
+            opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ]
+        else:
+            if self.ffmpeg_path:
+                opts["format"] = "bestvideo*+bestaudio/best"
+                opts["merge_output_format"] = "mp4"
+            else:
+                opts["format"] = "best"
+
+        return opts
+
+    def start_download(self):
+        if self.worker and self.worker.is_alive():
+            messagebox.showwarning(APP_TITLE, "Já existe um processo em andamento.")
+            return
+        if not self.validate():
+            return
+
+        self.cancel_requested = False
+        self.completed_items = 0
+        self.failed_items = 0
+        self.last_seen_playlist_index = 0
+        self.current_progress.set(0.0)
+        self.overall_progress.set(0.0)
+        self.current_item_var.set("Item atual: preparando...")
+        self.current_stats_var.set("Progresso do item: 0% | Velocidade: -- | ETA: --")
+
+        if self.total_items <= 0:
+            limit = self.limit_var.get().strip()
+            self.total_items = int(limit) if limit.isdigit() else 0
+        self._update_overall_stats()
+
+        self.log_line("")
+        self.log_line("Iniciando download...")
+        self.log_line(f"Tipo selecionado: {self.source_var.get()}")
+        self.log_line(f"Modo selecionado: {self.mode_var.get()}")
+        if self.mode_var.get() == "Vídeo MP4 compatível":
+            self.log_line(f"Qualidade selecionada: {self.quality_var.get()}")
+        if self.ffmpeg_path:
+            self.log_line(f"FFmpeg em uso: {self.ffmpeg_path}")
+        else:
+            self.log_line("FFmpeg não encontrado. O programa vai tentar primeiro formatos MP4 já prontos.")
+
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.status_var.set("Baixando...")
+        self.worker = threading.Thread(target=self._run_download, daemon=True)
+        self.worker.start()
+
+    def _run_download(self):
+        try:
+            from yt_dlp import YoutubeDL
+            from yt_dlp.utils import DownloadCancelled
+
+            opts = self._build_ydl_opts()
+            with YoutubeDL(opts) as ydl:
+                code = ydl.download([self.url_var.get().strip()])
+            if code == 0 and not self.cancel_requested:
+                self.queue.put(("done", "Download concluído."))
+            elif self.cancel_requested:
+                self.queue.put(("cancelled", "Download cancelado pelo usuário."))
+            else:
+                self.queue.put(("error", f"O processo terminou com código {code}."))
+        except Exception as e:
+            name = e.__class__.__name__
+            if "DownloadCancelled" in name or self.cancel_requested:
+                self.queue.put(("cancelled", "Download cancelado pelo usuário."))
+            else:
+                self.queue.put(("error", f"Erro inesperado: {e}"))
+
+    def _progress_hook(self, data: dict):
+        if self.cancel_requested:
+            try:
+                from yt_dlp.utils import DownloadCancelled
+                raise DownloadCancelled("Cancelado pelo usuário.")
+            except Exception as exc:
+                raise exc
+
+        status = data.get("status")
+        info = data.get("info_dict") or {}
+        title = info.get("title") or Path(data.get("filename") or data.get("tmpfilename") or "").name or "Sem título"
+        playlist_index = info.get("playlist_index")
+
+        if playlist_index:
+            try:
+                idx = int(playlist_index)
+                self.last_seen_playlist_index = max(self.last_seen_playlist_index, idx)
             except Exception:
                 pass
 
-        if temp_dir_link and temp_dir_link.exists():
-            shutil.rmtree(temp_dir_link, ignore_errors=True)
+        if status == "downloading":
+            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+            downloaded = data.get("downloaded_bytes") or 0
+            pct = (downloaded / total * 100.0) if total else 0.0
+            self.queue.put(
+                (
+                    "progress",
+                    {
+                        "title": title,
+                        "pct": pct,
+                        "downloaded": downloaded,
+                        "total": total,
+                        "speed": data.get("speed"),
+                        "eta": data.get("eta"),
+                        "playlist_index": self.last_seen_playlist_index,
+                    },
+                )
+            )
+        elif status == "finished":
+            self.completed_items += 1
+            self.queue.put(
+                (
+                    "progress_finished",
+                    {
+                        "title": title,
+                        "completed": self.completed_items,
+                        "playlist_index": self.last_seen_playlist_index,
+                    },
+                )
+            )
+
+    def stop_download(self):
+        self.cancel_requested = True
+        self.status_var.set("Parando...")
+        self.log_line("Solicitado encerramento do download...")
+        self.stop_btn.configure(state="disabled")
+
+    def _update_overall_stats(self):
+        total = self.total_items if self.total_items > 0 else max(self.completed_items, 0)
+        shown_total = total if total > 0 else "?"
+        self.overall_stats_var.set(f"Progresso total: {self.completed_items} concluído(s) de {shown_total}")
+        if total > 0:
+            self.overall_progress.set(min(100.0, (self.completed_items / total) * 100.0))
+        elif self.completed_items > 0:
+            self.overall_progress.set(100.0)
+        else:
+            self.overall_progress.set(0.0)
+
+    def _finalize_worker(self):
+        self.worker = None
+        self.start_btn.configure(state="normal")
+        self.stop_btn.configure(state="disabled")
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, msg = self.queue.get_nowait()
+                if kind == "log":
+                    self.log_line(msg)
+                elif kind == "playlist_position":
+                    current = msg.get("current") or 0
+                    total = msg.get("total") or 0
+                    if total and total > self.total_items:
+                        self.total_items = total
+                        self._update_overall_stats()
+                    if current:
+                        self.current_item_var.set(f"Item atual: posição {current} da lista")
+                elif kind == "analysis_done":
+                    self.total_items = msg["count"]
+                    self.info_title_var.set(f"Título: {msg['title']}")
+                    self.info_count_var.set(f"Itens: {msg['count']}")
+                    self.status_var.set("Análise concluída.")
+                    self._update_overall_stats()
+                    self._finalize_worker()
+                    messagebox.showinfo(APP_TITLE, "Análise concluída.")
+                elif kind == "progress":
+                    playlist_index = msg.get("playlist_index") or self.last_seen_playlist_index or (self.completed_items + 1)
+                    self.current_item_var.set(f"Item atual: {playlist_index} - {msg['title']}")
+                    self.current_progress.set(min(100.0, float(msg.get("pct") or 0.0)))
+                    self.current_stats_var.set(
+                        "Progresso do item: "
+                        f"{(msg.get('pct') or 0.0):.1f}% | "
+                        f"Baixado: {format_bytes(msg.get('downloaded'))} de {format_bytes(msg.get('total'))} | "
+                        f"Velocidade: {format_speed(msg.get('speed'))} | ETA: {format_eta(msg.get('eta'))}"
+                    )
+                elif kind == "progress_finished":
+                    self.current_progress.set(100.0)
+                    self.current_item_var.set(f"Concluído: {msg['title']}")
+                    self.current_stats_var.set("Arquivo finalizado. Aguardando o próximo item...")
+                    self._update_overall_stats()
+                elif kind == "done":
+                    self.current_progress.set(100.0)
+                    self.status_var.set(msg)
+                    self._update_overall_stats()
+                    self._finalize_worker()
+                    self.log_line(msg)
+                    messagebox.showinfo(APP_TITLE, msg)
+                elif kind == "cancelled":
+                    self.status_var.set(msg)
+                    self._finalize_worker()
+                    self.log_line(msg)
+                    messagebox.showinfo(APP_TITLE, msg)
+                elif kind == "error":
+                    self.status_var.set("Erro.")
+                    self._finalize_worker()
+                    self.log_line(msg)
+                    messagebox.showerror(APP_TITLE, msg)
+        except queue.Empty:
+            pass
+        finally:
+            self.root.after(120, self._poll_queue)
+
+
+def main():
+    root = tk.Tk()
+    try:
+        from ctypes import windll
+
+        windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    style = ttk.Style()
+    try:
+        style.theme_use("vista")
+    except Exception:
+        pass
+
+    App(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
     main()
+
